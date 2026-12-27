@@ -1261,11 +1261,51 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"WebSocket connection error: {str(e)}", exc_info=True)
 
 # ------------------------------------------------------
+# Helper: Delete a finished job's upload and derived audio
+# ------------------------------------------------------
+def delete_job_audio_files(job_dir: str, input_file_path: str) -> None:
+    """Remove a finished job's upload and derived audio, keeping transcripts.
+
+    Only files inside ``job_dir`` are touched. A file that cannot be deleted
+    is logged and left behind; it must not fail an already finished job.
+    """
+    job_dir_abs = os.path.abspath(job_dir)
+    candidates = [input_file_path]
+    candidates += [
+        os.path.join(job_dir, name)
+        for name in ("input.wav", "left_speaker.wav", "right_speaker.wav")
+    ]
+    try:
+        candidates += [
+            os.path.join(job_dir, name)
+            for name in os.listdir(job_dir)
+            if name.startswith("segment_") and name.endswith(".wav")
+        ]
+    except OSError as exc:
+        logger.warning("Could not list %s for audio cleanup: %s", job_dir, exc)
+    seen = set()
+    for path in candidates:
+        path_abs = os.path.abspath(path)
+        if path_abs in seen or os.path.dirname(path_abs) != job_dir_abs:
+            continue
+        seen.add(path_abs)
+        try:
+            os.remove(path_abs)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Could not delete %s after transcription: %s", path_abs, exc)
+
+# ------------------------------------------------------
 # Main Job Processing Function
 # ------------------------------------------------------
 def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, language: str, shutdown_event: Event):
     logger.info(f"Starting job {job_id} in {mode} mode with file {input_file_path}")
     job_info = dict(shared_jobs[job_id])
+    if job_info["status"] == "done":
+        # Queued twice. The upload is gone, so another run would turn the finished job into a failed one.
+        logger.info(f"Job {job_id} is already done, skipping it.")
+        return
     job_language = (language or job_info.get("language") or "en").lower()
     job_model = job_info.get("model", MODEL_WHISPER)
     estimated_transcription_time = job_info.get("estimated_time", 0.0)
@@ -1550,6 +1590,9 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
         if not job_audio_duration:
             job_audio_duration = get_audio_duration(job_input_file)
         record_runtime_sample(mode, job_language, job_model, job_audio_duration, actual_runtime)
+        # Transcripts and metadata stay; the upload and derived audio do not.
+        # input_file stays in the job data for the display/download filename.
+        delete_job_audio_files(job_dir, input_file_path)
         logger.info(f"Job {job_id} completed successfully.")
     except Exception as e:
         logger.error(f"Error in job {job_id}: {str(e)}", exc_info=True)
@@ -2011,6 +2054,8 @@ def restart_job(job_id: str):
         (job.get("language") or "en"),
         job.get("model", MODEL_WHISPER),
     )
+    # The manager's dict returns copies, so without this the job could be restarted twice.
+    jobs[job_id] = job
     save_job_metadata(job_id, job)
     job_queue.put({
         "job_id": job_id,
