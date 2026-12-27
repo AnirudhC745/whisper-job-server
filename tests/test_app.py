@@ -1,25 +1,28 @@
 import errno
 import io
+import json
 import math
 import os
 import shutil
 import struct
 import sys
 import threading
+import types
 import wave
 
+import numpy as np
 import pytest
 
-from conftest import EXAMPLE_WAV, FAKE_TRANSCRIPT
+from conftest import EXAMPLE_WAV, FAKE_PARAKEET_TRANSCRIPT, FAKE_TRANSCRIPT
 
 
-def upload(client, filename="tone.wav", data=None, headers=None, mode="one"):
+def upload(client, filename="tone.wav", data=None, headers=None, mode="one", language="en", model=None):
     if data is None:
         data = EXAMPLE_WAV.read_bytes()
     return client.post(
         "/upload",
         files={"file": (filename, data, "application/octet-stream")},
-        data={"mode": mode, "language": "en"},
+        data={"mode": mode, "language": language, **({"model": model} if model else {})},
         headers=headers or {},
     )
 
@@ -124,10 +127,112 @@ def test_cors_headers_absent_by_default(client):
     assert "access-control-allow-origin" not in response.headers
 
 
+@pytest.mark.parametrize(
+    ("language", "model", "expected"),
+    [
+        ("en", None, "parakeet"),
+        ("EN", "Parakeet", "parakeet"),
+        ("en", "whisper", "whisper"),
+        ("de", None, "whisper"),
+        ("de", "whisper", "whisper"),
+    ],
+)
+def test_upload_selects_model(client, app, language, model, expected):
+    response = upload(client, language=language, model=model)
+    assert response.status_code == 200, response.text
+    assert app.jobs[response.json()["job_id"]]["model"] == expected
+
+
+@pytest.mark.parametrize(("language", "model"), [("de", "parakeet"), ("en", "unknown")])
+def test_upload_rejects_unusable_model(client, app, language, model):
+    assert upload(client, language=language, model=model).status_code == 400
+    assert app.jobs == {}
+    assert os.listdir(app.JOB_BASE) == []
+
+
+def test_job_saved_without_model_stays_on_whisper(client, app):
+    job_id = upload(client).json()["job_id"]
+    metadata = os.path.join(app.JOB_BASE, job_id, "job_metadata.json")
+    with open(metadata, encoding="utf-8") as f:
+        saved = json.load(f)
+    assert saved.pop("model") == "parakeet"
+    with open(metadata, "w", encoding="utf-8") as f:
+        json.dump(saved, f)
+    assert app.load_jobs_from_disk()[job_id]["model"] == "whisper"
+
+
+def test_runtime_history_is_kept_per_model(app, monkeypatch):
+    monkeypatch.setattr(app, "runtime_history", {"one::en": {"avg_ratio": 2.0, "count": 1}})
+    monkeypatch.setattr(app, "save_runtime_history", lambda: None)
+    app.record_runtime_sample("one", "en", "parakeet", 100, app.PARAKEET_STARTUP_SECONDS + 5)
+    app.record_runtime_sample("one", "en", "parakeet", 1, 600)  # too short to say anything about speed
+    assert app.estimate_runtime_seconds(100, "one", "en", "whisper") == 200
+    assert app.estimate_runtime_seconds(1000, "one", "en", "parakeet") == app.PARAKEET_STARTUP_SECONDS + 50
+
+
+def test_long_audio_is_cut_at_pauses_and_timestamps_continue(app, tmp_path):
+    rate = 16000
+    # 250 s of noise with a pause at 100-101 s and another at 200-201 s.
+    samples = np.random.default_rng(0).integers(-8000, 8000, 250 * rate, dtype=np.int16)
+    samples[100 * rate:101 * rate] = 0
+    samples[200 * rate:201 * rate] = 0
+    path = str(tmp_path / "long.wav")
+    with wave.open(path, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(samples.tobytes())
+
+    chunks = []
+
+    class RecordingModel:
+        def transcribe(self, audio, **kwargs):
+            chunks.append(audio[0])
+            word = {"word": f"chunk{len(chunks)}", "start": 1.0, "end": 2.0}
+            return [types.SimpleNamespace(timestamp={"word": [word]})]
+
+    result = app.ParakeetModel(RecordingModel()).transcribe(path)
+
+    np.testing.assert_array_equal(np.concatenate(chunks) * 32768, samples)
+    first, second, third = result["segments"]
+    assert result["text"] == "chunk1 chunk2 chunk3"
+    assert first["start"] == 1.0
+    assert 101.0 < second["start"] < 102.0
+    assert 201.0 < third["start"] < 202.0
+
+
+def test_parakeet_lines_end_at_sentences_and_stay_short_in_run_on_speech(app):
+    def spoken(text):
+        return [{"word": word, "start": float(i), "end": i + 1.0} for i, word in enumerate(text.split())]
+
+    def lines(text):
+        return [segment["text"] for segment in app.parakeet_segments(spoken(text))]
+
+    assert lines("") == []
+    assert lines("Hello, there. How are you? Fine") == ["Hello, there.", "How are you?", "Fine"]
+    pause = spoken("Well, okay.")
+    pause[1].update(start=32.0, end=32.5)
+    assert [(s["start"], s["end"]) for s in app.parakeet_segments(pause)] == [(0.0, 1.0), (32.0, 32.5)]
+    run_on = lines("a, " * 25)
+    assert [len(line.split()) for line in run_on] == [10, 10, 5]
+    unpunctuated = lines("a " * 45)
+    assert [len(line.split()) for line in unpunctuated] == [20, 20, 5]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg not installed")
+def test_worker_uses_parakeet_by_default(fake_ml_stack, client):
+    app = fake_ml_stack
+    job_id = upload(client).json()["job_id"]
+    queued = app.job_queue.get_nowait()
+    app.process_job(app.jobs, job_id, queued["file_location"], queued["mode"], queued["language"], threading.Event())
+
+    assert app.jobs[job_id]["status"] == "done", app.jobs[job_id].get("error")
+    assert client.get(f"/download/{job_id}/without").text == FAKE_PARAKEET_TRANSCRIPT
+    assert client.get(f"/download/{job_id}/with").text == f"[0.00s - 1.00s] {FAKE_PARAKEET_TRANSCRIPT}"
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg not installed")
 def test_worker_transcribes_example_wav_with_fake_model(fake_ml_stack, client):
     app = fake_ml_stack
-    job_id = upload(client, filename="tone.wav").json()["job_id"]
+    job_id = upload(client, filename="tone.wav", model="whisper").json()["job_id"]
     queued = app.job_queue.get_nowait()
     app.process_job(app.jobs, job_id, queued["file_location"], queued["mode"], queued["language"], threading.Event())
 
@@ -184,7 +289,7 @@ def test_stereo_worker_preserves_both_channel_signals(fake_ml_stack, client, mon
         return model
 
     monkeypatch.setattr(sys.modules["whisper"], "load_model", load_model)
-    response = upload(client, filename="stereo.wav", data=audio.getvalue(), mode="stereo")
+    response = upload(client, filename="stereo.wav", data=audio.getvalue(), mode="stereo", model="whisper")
     assert response.status_code == 200, response.text
     job_id = response.json()["job_id"]
     queued = app.job_queue.get_nowait()
