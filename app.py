@@ -1047,18 +1047,27 @@ def run_sortformer_diarization(audio_path: str) -> list[dict]:
     return parsed_segments
 
 
-def process_sortformer_diarization(shared_jobs, job_id: str, job_dir: str, job_input_file: str, job_language: str, whisper_model) -> dict | None:
+def process_sortformer_diarization(
+    shared_jobs,
+    job_id: str,
+    job_dir: str,
+    job_input_file: str,
+    job_language: str,
+    whisper_model,
+    job_state_lock: threading.Lock,
+) -> dict | None:
     segments = run_sortformer_diarization(job_input_file)
     if not segments:
         return None
     total_segments = len(segments)
-    current_info = dict(shared_jobs[job_id])
-    current_info["progress_strategy"] = "segments"
-    current_info["segments_total"] = total_segments
-    current_info["segments_completed"] = 0
-    current_info["diarization_model"] = SORTFORMER_MODEL_ID
-    current_info.pop("diarization_retry", None)
-    shared_jobs[job_id] = current_info
+    with job_state_lock:
+        current_info = dict(shared_jobs[job_id])
+        current_info["progress_strategy"] = "segments"
+        current_info["segments_total"] = total_segments
+        current_info["segments_completed"] = 0
+        current_info["diarization_model"] = SORTFORMER_MODEL_ID
+        current_info.pop("diarization_retry", None)
+        shared_jobs[job_id] = current_info
 
     global_segments = []
     segment_infos: list[dict] = []
@@ -1163,10 +1172,11 @@ def process_sortformer_diarization(shared_jobs, job_id: str, job_dir: str, job_i
         segments_completed += 1
         if total_segments > 0:
             progress_fraction = min(segments_completed / total_segments, 1.0)
-            current_info = dict(shared_jobs[job_id])
-            current_info["segments_completed"] = segments_completed
-            current_info["progress"] = int(progress_fraction * 100)
-            shared_jobs[job_id] = current_info
+            with job_state_lock:
+                current_info = dict(shared_jobs[job_id])
+                current_info["segments_completed"] = segments_completed
+                current_info["progress"] = int(progress_fraction * 100)
+                shared_jobs[job_id] = current_info
 
     if not global_segments:
         return None
@@ -1177,9 +1187,10 @@ def process_sortformer_diarization(shared_jobs, job_id: str, job_dir: str, job_i
         segment_infos,
     )
 
-    current_info = dict(shared_jobs[job_id])
-    current_info["speakers_detected"] = speakers_detected
-    shared_jobs[job_id] = current_info
+    with job_state_lock:
+        current_info = dict(shared_jobs[job_id])
+        current_info["speakers_detected"] = speakers_detected
+        shared_jobs[job_id] = current_info
 
     return {
         "merged_plain": merged_plain,
@@ -1357,28 +1368,39 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
     shared_jobs[job_id] = job_info
     save_job_metadata(job_id, job_info)
     start_time = time.time()
+    stop_updater = threading.Event()
+    job_state_lock = threading.Lock()
 
     def background_progress_updater():
-        while True:
-            if shutdown_event.is_set():
+        while not stop_updater.is_set() and not shutdown_event.is_set():
+            reached_full_progress = False
+            with job_state_lock:
+                if stop_updater.is_set() or shutdown_event.is_set():
+                    return
+                current_info = dict(shared_jobs[job_id])
+                if current_info["status"] not in ("processing", "pending"):
+                    return
+                elapsed = time.time() - start_time
+                fraction = min(elapsed / estimated_transcription_time if estimated_transcription_time > 0 else 0.0, 1.0)
+                strategy = current_info.get("progress_strategy", "elapsed")
+                if strategy == "elapsed":
+                    current_info["progress"] = int(fraction * 100)
+                current_info["eta"] = max(int(estimated_transcription_time - elapsed), 0)
+                shared_jobs[job_id] = current_info
+                # Ephemeral fields are not saved to disk.
+                if current_info["progress"] >= 100:
+                    reached_full_progress = True
+            if reached_full_progress:
                 return
-            current_info = dict(shared_jobs[job_id])
-            if current_info["status"] not in ("processing", "pending"):
-                return
-            elapsed = time.time() - start_time
-            fraction = min(elapsed / estimated_transcription_time if estimated_transcription_time > 0 else 0.0, 1.0)
-            strategy = current_info.get("progress_strategy", "elapsed")
-            if strategy == "elapsed":
-                current_info["progress"] = int(fraction * 100)
-            current_info["eta"] = max(int(estimated_transcription_time - elapsed), 0)
-            shared_jobs[job_id] = current_info
-            # Ephemeral fields are not saved to disk.
-            if current_info["progress"] >= 100:
-                return
-            time.sleep(1)
+            stop_updater.wait(1)
 
     updater_thread = threading.Thread(target=background_progress_updater, daemon=True)
     updater_thread.start()
+
+    def stop_progress_updater():
+        stop_updater.set()
+        if updater_thread.is_alive():
+            updater_thread.join(timeout=2.0)
 
     job_dir = os.path.join(JOB_BASE, job_id)
     job_input_file = os.path.join(job_dir, "input.wav")
@@ -1435,6 +1457,7 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
                         job_input_file,
                         job_language,
                         model,
+                        job_state_lock,
                     )
                 except Exception as sort_exc:
                     logger.warning("Sortformer diarization workflow failed: %s", sort_exc, exc_info=True)
@@ -1468,15 +1491,16 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
                 ]
 
                 total_segments = len(diar_segs)
-                current_info = dict(shared_jobs[job_id])
-                current_info["progress_strategy"] = "segments"
-                current_info["segments_total"] = total_segments
-                current_info["segments_completed"] = 0
-                current_info["diarization_model"] = pipeline_id
-                current_info["speakers_detected"] = []
-                if total_segments == 0:
-                    current_info["progress"] = 100
-                shared_jobs[job_id] = current_info
+                with job_state_lock:
+                    current_info = dict(shared_jobs[job_id])
+                    current_info["progress_strategy"] = "segments"
+                    current_info["segments_total"] = total_segments
+                    current_info["segments_completed"] = 0
+                    current_info["diarization_model"] = pipeline_id
+                    current_info["speakers_detected"] = []
+                    if total_segments == 0:
+                        current_info["progress"] = 100
+                    shared_jobs[job_id] = current_info
 
                 segment_infos: list[dict] = []
                 global_segments = []
@@ -1579,19 +1603,21 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
                     segments_completed += 1
                     if total_segments > 0:
                         progress_fraction = min(segments_completed / total_segments, 1.0)
-                        current_info = dict(shared_jobs[job_id])
-                        current_info["segments_completed"] = segments_completed
-                        current_info["progress"] = int(progress_fraction * 100)
-                        shared_jobs[job_id] = current_info
+                        with job_state_lock:
+                            current_info = dict(shared_jobs[job_id])
+                            current_info["segments_completed"] = segments_completed
+                            current_info["progress"] = int(progress_fraction * 100)
+                            shared_jobs[job_id] = current_info
                 global_segments.sort(key=lambda x: x["start"])
 
                 merged_plain, merged_ts, speakers_detected = finalize_diarization_segments(
                     global_segments,
                     segment_infos,
                 )
-                current_info = dict(shared_jobs[job_id])
-                current_info["speakers_detected"] = speakers_detected
-                shared_jobs[job_id] = current_info
+                with job_state_lock:
+                    current_info = dict(shared_jobs[job_id])
+                    current_info["speakers_detected"] = speakers_detected
+                    shared_jobs[job_id] = current_info
 
             else:
                 logger.info(
@@ -1612,15 +1638,17 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
         with open(out_ts, "w", encoding="utf-8") as f:
             f.write("\n".join(merged_ts))
 
-        final_info = dict(shared_jobs[job_id])
-        final_info.update({
-            "status": "done",
-            "progress": 100,
-            "eta": 0,
-            "result_files": {"without": out_plain, "with": out_ts},
-            "language": job_language
-        })
-        shared_jobs[job_id] = final_info
+        stop_progress_updater()
+        with job_state_lock:
+            final_info = dict(shared_jobs[job_id])
+            final_info.update({
+                "status": "done",
+                "progress": 100,
+                "eta": 0,
+                "result_files": {"without": out_plain, "with": out_ts},
+                "language": job_language
+            })
+            shared_jobs[job_id] = final_info
         save_job_metadata(job_id, final_info)
         actual_runtime = time.time() - start_time
         if not job_audio_duration:
@@ -1632,16 +1660,18 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
         logger.info(f"Job {job_id} completed successfully.")
     except Exception as e:
         logger.error(f"Error in job {job_id}: {str(e)}", exc_info=True)
-        error_info = dict(shared_jobs[job_id])
-        error_info.update({
-            "status": "failed",
-            "error": str(e),
-            "language": job_language
-        })
-        shared_jobs[job_id] = error_info
+        stop_progress_updater()
+        with job_state_lock:
+            error_info = dict(shared_jobs[job_id])
+            error_info.update({
+                "status": "failed",
+                "error": str(e),
+                "language": job_language
+            })
+            shared_jobs[job_id] = error_info
         save_job_metadata(job_id, error_info)
     finally:
-        updater_thread.join(timeout=2.0)
+        stop_progress_updater()
 
 # ------------------------------------------------------
 # Helper: Split stereo

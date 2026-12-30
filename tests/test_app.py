@@ -792,3 +792,53 @@ def test_parakeet_worker_runs_in_diarization_mode(fake_ml_stack, client, monkeyp
     download = client.get(f"/download/{job_id}/without")
     assert download.status_code == 200
     assert download.text.count(FAKE_PARAKEET_TRANSCRIPT) == len(turns)
+
+
+@pytest.mark.parametrize("should_fail", [False, True])
+def test_background_progress_updater_does_not_overwrite_terminal_state(
+    fake_ml_stack, client, monkeypatch, should_fail
+):
+    app = fake_ml_stack
+    job_id = upload(client, mode="one", model="whisper").json()["job_id"]
+    queued = app.job_queue.get_nowait()
+
+    job_info = dict(app.jobs[job_id])
+    job_info["estimated_time"] = 60.0
+    app.jobs[job_id] = job_info
+
+    main_thread = threading.current_thread()
+    updater_in_critical_section = threading.Event()
+    real_time = app.time.time
+
+    def delayed_updater_time():
+        if threading.current_thread() is not main_thread and not updater_in_critical_section.is_set():
+            updater_in_critical_section.set()
+            time.sleep(0.08)
+        return real_time()
+
+    monkeypatch.setattr(app.time, "time", delayed_updater_time)
+    monkeypatch.setattr(app, "run_ffmpeg_command", lambda args: None)
+
+    class RacingModel:
+        def transcribe(self, audio_path, language="en", fp16=False):
+            assert updater_in_critical_section.wait(timeout=2.0)
+            if should_fail:
+                raise RuntimeError("simulated transcription failure")
+            return {"segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]}
+
+    monkeypatch.setattr(app, "load_transcription_model", lambda model_name: RacingModel())
+
+    started = time.monotonic()
+    app.process_job(app.jobs, job_id, queued["file_location"], queued["mode"], queued["language"], threading.Event())
+    elapsed = time.monotonic() - started
+
+    final_job = app.jobs[job_id]
+    if should_fail:
+        assert final_job["status"] == "failed"
+        assert "simulated transcription failure" in final_job["error"]
+    else:
+        assert final_job["status"] == "done"
+        assert final_job["progress"] == 100
+        assert final_job["eta"] == 0
+        assert "result_files" in final_job
+    assert elapsed < 0.8
