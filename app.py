@@ -107,6 +107,11 @@ UPLOAD_CHUNK_BYTES = BYTES_PER_MB
 MODEL_PARAKEET = "parakeet"
 MODEL_WHISPER = "whisper"
 MODELS = (MODEL_PARAKEET, MODEL_WHISPER)
+# Transcription modes a job can use.
+MODE_ONE = "one"
+MODE_STEREO = "stereo"
+MODE_DIARIZATION = "diarization"
+MODES = (MODE_ONE, MODE_STEREO, MODE_DIARIZATION)
 WHISPER_MODEL_NAME = "large-v2"
 PARAKEET_MODEL_ID = "nvidia/parakeet-unified-en-0.6b"
 # Parakeet attends over the whole clip, so its memory use grows with the square
@@ -136,14 +141,14 @@ runtime_history = {}
 
 # Baseline ratios are used until enough history is gathered.
 DEFAULT_SPEED_RATIOS = {
-    "one": 1.0,
-    "stereo": 1.2,
-    "diarization": 3.0,
+    MODE_ONE: 1.0,
+    MODE_STEREO: 1.2,
+    MODE_DIARIZATION: 3.0,
 }
 PARAKEET_SPEED_RATIOS = {
-    "one": 0.1,
-    "stereo": 0.2,
-    "diarization": 1.5,
+    MODE_ONE: 0.1,
+    MODE_STEREO: 0.2,
+    MODE_DIARIZATION: 1.5,
 }
 # Importing NeMo and loading the model takes about this long whatever the audio
 # length, so it is kept out of the Parakeet ratios.
@@ -1273,6 +1278,14 @@ def upload_extension(filename: str | None) -> str:
     return ext
 
 
+def select_mode(mode: str | None) -> str:
+    """Normalize and validate the transcription mode for an upload."""
+    selected = (mode or "").strip().lower()
+    if selected not in MODES:
+        raise HTTPException(status_code=400, detail="Unknown mode. Accepted modes: " + ", ".join(MODES))
+    return selected
+
+
 def select_model(model: str | None, language: str) -> str:
     """Return the model for an upload, defaulting to Parakeet for English and Whisper for the rest."""
     if not model:
@@ -1412,7 +1425,7 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
                 "-i",
                 input_file_path,
                 "-ac",
-                "2" if mode == "stereo" else "1",
+                "2" if mode == MODE_STEREO else "1",
                 "-ar",
                 "16000",
                 "-f",
@@ -1429,7 +1442,7 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
             raise
         model = load_transcription_model(job_model)
         logger.info(f"Model '{job_model}' loaded in process_job")
-        if mode == "one":
+        if mode == MODE_ONE:
             result = model.transcribe(
                 job_input_file,
                 language=job_language,
@@ -1441,12 +1454,12 @@ def process_job(shared_jobs, job_id: str, input_file_path: str, mode: str, langu
                 start, end, text = seg["start"], seg["end"], seg["text"]
                 merged_plain.append(text)
                 merged_ts.append(f"[{start:.2f}s - {end:.2f}s] {text}")
-        elif mode == "stereo":
+        elif mode == MODE_STEREO:
             left_file, right_file = split_stereo(job_input_file, job_dir)
             left_plain, left_ts = transcribe_audio(model, left_file, "Speaker 1", job_language)
             right_plain, right_ts = transcribe_audio(model, right_file, "Speaker 2", job_language)
             merged_plain, merged_ts = merge_transcripts((left_plain, left_ts), (right_plain, right_ts))
-        elif mode == "diarization":
+        elif mode == MODE_DIARIZATION:
             sortformer_result = None
             if SORTFORMER_ENABLED:
                 try:
@@ -2040,7 +2053,7 @@ def index():
 @app.post("/upload", dependencies=[Depends(require_token)])
 async def upload_file(
     file: UploadFile = File(...),
-    mode: str = Form(...),
+    mode: str = Form(""),
     language: str = Form("en"),
     model: str = Form("")
 ):
@@ -2048,9 +2061,10 @@ async def upload_file(
     selected_language = (language or "en").lower()
     display_name = safe_display_name(file.filename)
     extension = upload_extension(file.filename)
+    selected_mode = select_mode(mode)
     selected_model = select_model(model, selected_language)
     logger.info(
-        f"New upload request: job_id={job_id}, filename={display_name}, mode={mode}, "
+        f"New upload request: job_id={job_id}, filename={display_name}, mode={selected_mode}, "
         f"language={selected_language}, model={selected_model}"
     )
     job_dir = os.path.join(JOB_BASE, job_id)
@@ -2078,12 +2092,12 @@ async def upload_file(
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
     duration_sec = get_audio_duration(file_location)
-    estimated_time = estimate_runtime_seconds(duration_sec, mode, selected_language, selected_model)
+    estimated_time = estimate_runtime_seconds(duration_sec, selected_mode, selected_language, selected_model)
     job_info = {
         "status": "pending",
         "input_file": file_location,
         "original_filename": display_name,
-        "mode": mode,
+        "mode": selected_mode,
         "language": selected_language,
         "model": selected_model,
         "progress": 0,
@@ -2098,7 +2112,7 @@ async def upload_file(
     job_queue.put({
         "job_id": job_id,
         "file_location": file_location,
-        "mode": mode,
+        "mode": selected_mode,
         "language": selected_language
     })
     return {"job_id": job_id, "message": "File uploaded and job queued."}
@@ -2113,7 +2127,7 @@ def restart_job(job_id: str):
     job = jobs[job_id]
     if job["status"] not in ("failed", "cancelled"):
         raise HTTPException(status_code=400, detail="Only failed or cancelled jobs can be restarted.")
-    if job.get("mode") not in ("one", "stereo", "diarization"):
+    if job.get("mode") not in MODES:
         raise HTTPException(status_code=400, detail="Job mode is missing or not supported.")
     input_file = job.get("input_file") or ""
     if not input_file or not os.path.isfile(input_file):

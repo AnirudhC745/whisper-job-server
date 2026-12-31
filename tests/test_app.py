@@ -160,6 +160,37 @@ def test_upload_rejects_unusable_model(client, app, language, model):
     assert os.listdir(app.JOB_BASE) == []
 
 
+@pytest.mark.parametrize(
+    ("raw_mode", "expected"),
+    [
+        ("one", "one"),
+        ("stereo", "stereo"),
+        ("diarization", "diarization"),
+        (" ONE ", "one"),
+        ("Stereo", "stereo"),
+        ("\tDiArIzAtIoN\n", "diarization"),
+    ],
+)
+def test_upload_accepts_and_normalizes_valid_mode(client, app, raw_mode, expected):
+    response = upload(client, mode=raw_mode)
+    assert response.status_code == 200, response.text
+    job_id = response.json()["job_id"]
+    assert app.jobs[job_id]["mode"] == expected
+    assert app.job_queue.get_nowait()["mode"] == expected
+
+
+@pytest.mark.parametrize("invalid_mode", ["invalid", "", "   ", "two"])
+def test_upload_rejects_invalid_mode(client, app, invalid_mode):
+    response = upload(client, mode=invalid_mode)
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    for accepted_mode in app.MODES:
+        assert accepted_mode in detail
+    assert app.jobs == {}
+    assert os.listdir(app.JOB_BASE) == []
+    assert app.job_queue.empty()
+
+
 @pytest.mark.parametrize("transcripts", [(), ("output_without_timestamps.txt", "output_with_timestamps.txt")])
 def test_load_jobs_from_disk_preserves_failed_error_and_marks_interrupted_jobs(app, transcripts):
     failed_dir = os.path.join(app.JOB_BASE, "failed-job")
